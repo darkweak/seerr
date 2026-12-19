@@ -56,6 +56,22 @@ export interface JellyfinSettings {
   serverId: string;
   apiKey: string;
 }
+
+export interface AdditionalMediaServer {
+  id: string;
+  type: MediaServerType.PLEX | MediaServerType.JELLYFIN | MediaServerType.EMBY;
+  name: string;
+  serverId: string;
+  ip: string;
+  port: number;
+  useSsl: boolean;
+  urlBase: string;
+  externalUrl: string;
+  token: string;
+  userId?: string;
+  libraries: Library[];
+}
+
 export interface TautulliSettings {
   hostname?: string;
   port?: number;
@@ -382,6 +398,7 @@ export interface AllSettings {
   main: MainSettings;
   plex: PlexSettings;
   jellyfin: JellyfinSettings;
+  mediaServers: AdditionalMediaServer[];
   tautulli: TautulliSettings;
   radarr: RadarrSettings[];
   sonarr: SonarrSettings[];
@@ -456,6 +473,7 @@ class Settings {
         serverId: '',
         apiKey: '',
       },
+      mediaServers: [],
       tautulli: {},
       metadataSettings: {
         tv: MetadataProviderType.TMDB,
@@ -665,6 +683,14 @@ class Settings {
 
   set jellyfin(data: JellyfinSettings) {
     this.data.jellyfin = mergeSettings(this.data.jellyfin, data);
+  }
+
+  get mediaServers(): AdditionalMediaServer[] {
+    return this.data.mediaServers;
+  }
+
+  set mediaServers(data: AdditionalMediaServer[]) {
+    this.data.mediaServers = data;
   }
 
   get tautulli(): TautulliSettings {

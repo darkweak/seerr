@@ -239,3 +239,15 @@ Seerr will perform a full scan of your Plex libraries once every 24 hours (recen
 </TabItem>
 
 </Tabs>
+
+## Additional Media Servers
+
+You can add more Plex, Jellyfin and Emby servers under **Additional Media Servers** on the media server settings page. Enable the libraries you want Seerr to scan on each server. A title stays available until it is gone from all servers.
+
+The server Seerr was set up with stays the primary one, and is used for sign-in, users and Tautulli. Users who only have an account on an additional Jellyfin or Emby server cannot sign in. If the primary server is Plex, users with access to an additional Plex server through the owner's Plex account can.
+
+Jellyfin and Emby servers need an API key. Plex servers need [a token](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/), unless they belong to the Seerr owner's Plex account.
+
+## Finished Downloads
+
+When Radarr or Sonarr imports a download, Seerr asks all media servers to refresh their enabled libraries. This happens when the **Download Sync** job runs, which is every minute by default.
