@@ -11,14 +11,16 @@ import type {
 } from '@server/api/themoviedb/interfaces';
 import { getRepository } from '@server/datasource';
 import { User } from '@server/entity/User';
+import { createPlexClient, isPlexType } from '@server/lib/mediaServers';
 import type {
   MediaIds,
+  ProcessOptions,
   ProcessableSeason,
   RunnableScanner,
   StatusBase,
 } from '@server/lib/scanners/baseScanner';
 import BaseScanner from '@server/lib/scanners/baseScanner';
-import type { Library } from '@server/lib/settings';
+import type { AdditionalMediaServer, Library } from '@server/lib/settings';
 import { getSettings } from '@server/lib/settings';
 import { uniqWith } from 'lodash';
 
@@ -46,6 +48,7 @@ class PlexScanner
   implements RunnableScanner<SyncStatus>
 {
   private plexClient: PlexAPI;
+  private additionalServer?: AdditionalMediaServer;
   private libraries: Library[];
   private currentLibrary: Library;
   private isRecentOnly = false;
@@ -65,7 +68,8 @@ class PlexScanner
     };
   }
 
-  public async run(): Promise<void> {
+  /** Scans every Plex server, or only the additional one with this ID */
+  public async run(serverId?: string): Promise<void> {
     const settings = getSettings();
     const sessionId = this.startRun();
     try {
@@ -79,12 +83,51 @@ class PlexScanner
         return this.log('No admin configured. Plex scan skipped.', 'warn');
       }
 
-      this.plexClient = new PlexAPI({ plexToken: admin.plexToken });
+      if (!serverId && isPlexType(settings.main.mediaServerType)) {
+        await this.scanServer(
+          new PlexAPI({ plexToken: admin.plexToken }),
+          settings.plex.libraries,
+          sessionId
+        );
+      }
 
-      this.libraries = settings.plex.libraries.filter(
-        (library) => library.enabled
+      for (const server of settings.mediaServers) {
+        if (isPlexType(server.type) && (!serverId || server.id === serverId)) {
+          await this.scanServer(
+            createPlexClient(server, admin.plexToken ?? undefined),
+            server.libraries,
+            sessionId,
+            server
+          );
+        }
+      }
+
+      this.log(
+        this.isRecentOnly
+          ? 'Recently Added Scan Complete'
+          : 'Full Scan Complete',
+        'info'
       );
+    } catch (e) {
+      this.log('Scan interrupted', 'error', {
+        errorMessage: e.message,
+      });
+    } finally {
+      this.endRun(sessionId);
+    }
+  }
 
+  private async scanServer(
+    plexClient: PlexAPI,
+    libraries: Library[],
+    sessionId: string,
+    additionalServer?: AdditionalMediaServer
+  ): Promise<void> {
+    this.plexClient = plexClient;
+    this.additionalServer = additionalServer;
+    this.libraries = libraries.filter((library) => library.enabled);
+
+    try {
       const hasHama = await this.hasHamaAgent();
       if (hasHama) {
         await animeList.sync();
@@ -127,18 +170,7 @@ class PlexScanner
           await this.loop(this.processItem.bind(this), { sessionId });
 
           // After run completes, update last scan time
-          const newLibraries = settings.plex.libraries.map((lib) => {
-            if (lib.id === library.id) {
-              return {
-                ...lib,
-                lastScan: Date.now(),
-              };
-            }
-            return lib;
-          });
-
-          settings.plex.libraries = newLibraries;
-          await settings.save();
+          await this.updateLastScan(library.id);
         }
       } else {
         for (const library of this.libraries) {
@@ -147,19 +179,46 @@ class PlexScanner
           await this.paginateLibrary(library, { sessionId });
         }
       }
-      this.log(
-        this.isRecentOnly
-          ? 'Recently Added Scan Complete'
-          : 'Full Scan Complete',
-        'info'
-      );
     } catch (e) {
-      this.log('Scan interrupted', 'error', {
+      if (!this.running || this.sessionId !== sessionId) {
+        throw e;
+      }
+
+      this.log('Failed to scan Plex server', 'error', {
+        server: additionalServer?.name ?? getSettings().plex.name,
         errorMessage: e.message,
       });
-    } finally {
-      this.endRun(sessionId);
     }
+  }
+
+  private async updateLastScan(libraryId: string): Promise<void> {
+    const settings = getSettings();
+    // Settings may have changed during the scan
+    const server = this.additionalServer
+      ? settings.mediaServers.find(({ id }) => id === this.additionalServer?.id)
+      : settings.plex;
+
+    if (!server) {
+      return;
+    }
+
+    server.libraries = server.libraries.map((library) =>
+      library.id === libraryId ? { ...library, lastScan: Date.now() } : library
+    );
+    await settings.save();
+  }
+
+  private getItemReference(
+    ratingKey: string
+  ): Pick<ProcessOptions, 'ratingKey' | 'mediaServerItem'> {
+    return this.additionalServer
+      ? {
+          mediaServerItem: {
+            serverId: this.additionalServer.id,
+            itemId: ratingKey,
+          },
+        }
+      : { ratingKey };
   }
 
   private async paginateLibrary(
@@ -245,7 +304,7 @@ class PlexScanner
     );
     const details = {
       mediaAddedAt: new Date(plexitem.addedAt * 1000),
-      ratingKey: plexitem.ratingKey,
+      ...this.getItemReference(plexitem.ratingKey),
       title: plexitem.title,
     };
 
@@ -314,7 +373,7 @@ class PlexScanner
     // If the media is from HAMA, and doesn't have a TVDb ID, we will treat it
     // as a special HAMA movie
     if (mediaIds.tmdbId && !mediaIds.tvdbId && mediaIds.isHama) {
-      this.processHamaMovie(metadata, mediaIds.tmdbId);
+      await this.processHamaMovie(metadata, mediaIds.tmdbId);
       return;
     }
 
@@ -382,7 +441,7 @@ class PlexScanner
       processableSeasons,
       {
         mediaAddedAt: new Date(metadata.addedAt * 1000),
-        ratingKey: ratingKey,
+        ...this.getItemReference(ratingKey),
         title: metadata.title,
       }
     );

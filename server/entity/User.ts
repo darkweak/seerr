@@ -99,6 +99,10 @@ export class User {
   @Column({ type: 'varchar', nullable: true })
   public jellyfinUserId?: string | null;
 
+  /** The additional media server the user comes from, if not the primary one */
+  @Column({ type: 'varchar', nullable: true })
+  public mediaServerId?: string | null;
+
   @Column({ type: 'varchar', nullable: true, select: false })
   public jellyfinDeviceId?: string | null;
 

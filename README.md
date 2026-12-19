@@ -17,6 +17,7 @@
 ## Current Features
 
 - Full Jellyfin/Emby/Plex integration including authentication with user import & management.
+- Multiple Jellyfin/Emby/Plex servers and accounts at once: titles, sign-in and user import from all of them.
 - Support for **PostgreSQL** and **SQLite** databases.
 - Supports Movies, Shows and Mixed Libraries.
 - Ability to change email addresses for SMTP purposes.

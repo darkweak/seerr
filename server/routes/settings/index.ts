@@ -18,6 +18,11 @@ import { scheduleJob, scheduledJobs } from '@server/job/schedule';
 import type { AvailableCacheIds } from '@server/lib/cache';
 import cacheManager from '@server/lib/cache';
 import ImageProxy from '@server/lib/imageproxy';
+import {
+  createJellyfinClient,
+  getJellyfinServers,
+  getPlexUsersWithAccess,
+} from '@server/lib/mediaServers';
 import { Permission } from '@server/lib/permissions';
 import { jellyfinFullScanner } from '@server/lib/scanners/jellyfin';
 import { plexFullScanner } from '@server/lib/scanners/plex';
@@ -40,6 +45,7 @@ import path from 'path';
 import semver from 'semver';
 import { URL } from 'url';
 import { z } from 'zod';
+import mediaServerRoutes from './mediaservers';
 import metadataRoutes from './metadata';
 import notificationRoutes from './notifications';
 import radarrRoutes from './radarr';
@@ -52,6 +58,7 @@ settingsRoutes.use('/radarr', radarrRoutes);
 settingsRoutes.use('/sonarr', sonarrRoutes);
 settingsRoutes.use('/discover', discoverSettingRoutes);
 settingsRoutes.use('/metadatas', metadataRoutes);
+settingsRoutes.use('/mediaservers', mediaServerRoutes);
 
 const libraryUpdateSchema = z.object({
   enabled: z.boolean(),
@@ -470,8 +477,25 @@ settingsRoutes.get('/jellyfin/users', async (req, res) => {
   );
 
   jellyfinClient.setUserId(admin.jellyfinUserId ?? '');
-  const resp = await jellyfinClient.getUsers();
-  const users = resp.users.map((user) => ({
+  const jellyfinUsers = (await jellyfinClient.getUsers()).users;
+
+  for (const server of getJellyfinServers()) {
+    try {
+      const client = createJellyfinClient(
+        server,
+        settings.network.apiRequestTimeout
+      );
+      jellyfinUsers.push(...(await client.getUsers()).users);
+    } catch (e) {
+      logger.error('Failed to list the users of a media server', {
+        label: 'API',
+        server: server.name,
+        errorMessage: e.message,
+      });
+    }
+  }
+
+  const users = jellyfinUsers.map((user) => ({
     username: user.Name,
     id: user.Id,
     thumb: `/avatarproxy/${user.Id}`,
@@ -542,18 +566,9 @@ settingsRoutes.get(
         select: { id: true, plexToken: true },
         where: { id: 1 },
       });
-      const plexApi = new PlexTvAPI(admin.plexToken ?? '');
-      const plexUsers = (await plexApi.getUsers()).MediaContainer.User.map(
-        (user) => user.$
+      const plexUsers = (
+        await getPlexUsersWithAccess(admin.plexToken ?? '')
       ).filter((user) => user.email);
-
-      const unimportedPlexUsers: {
-        id: string;
-        title: string;
-        username: string;
-        email: string;
-        thumb: string;
-      }[] = [];
 
       const plexIds = plexUsers.map((plexUser) => plexUser.id);
       const plexEmails = plexUsers.map((plexUser) =>
@@ -567,19 +582,13 @@ settingsRoutes.get(
         .orWhere('user.email IN (:...plexEmails)', { plexEmails })
         .getMany();
 
-      await Promise.all(
-        plexUsers.map(async (plexUser) => {
-          if (
-            !existingUsers.find(
-              (user) =>
-                user.plexId === parseInt(plexUser.id) ||
-                user.email === plexUser.email.toLowerCase()
-            ) &&
-            (await plexApi.checkUserAccess(parseInt(plexUser.id)))
-          ) {
-            unimportedPlexUsers.push(plexUser);
-          }
-        })
+      const unimportedPlexUsers = plexUsers.filter(
+        (plexUser) =>
+          !existingUsers.find(
+            (user) =>
+              user.plexId === parseInt(plexUser.id) ||
+              user.email === plexUser.email.toLowerCase()
+          )
       );
 
       return res.status(200).json(sortBy(unimportedPlexUsers, 'username'));

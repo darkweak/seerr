@@ -576,6 +576,74 @@ describe('POST /auth/jellyfin/quickconnect/authenticate', () => {
   });
 });
 
+describe('POST /auth/jellyfin with an additional server', () => {
+  beforeEach(() => {
+    configureJellyfin();
+    getSettings().mediaServers = [
+      {
+        id: 'living-room',
+        type: MediaServerType.EMBY,
+        name: 'Living Room',
+        serverId: 'living-room-id',
+        ip: 'living-room.local',
+        port: 8096,
+        useSsl: false,
+        urlBase: '',
+        externalUrl: '',
+        token: 'living-room-key',
+        libraries: [],
+      },
+    ];
+    axiosHeadMock.mock.resetCalls();
+  });
+
+  it('signs in a user of the additional server', async (t) => {
+    t.mock.method(
+      JellyfinAPI.prototype,
+      'login',
+      async function (this: JellyfinAPI, username: string) {
+        if (
+          username !== 'alice' ||
+          !this['axios'].defaults.baseURL?.includes('living-room.local')
+        ) {
+          throw new ApiError(401, ApiErrorCode.InvalidCredentials);
+        }
+
+        return {
+          User: {
+            Id: 'jf-living-room-alice',
+            Name: 'alice',
+            ServerId: 'living-room-id',
+            Policy: { IsAdministrator: false },
+          },
+          AccessToken: 'token',
+        };
+      }
+    );
+
+    const res = await request(app)
+      .post('/auth/jellyfin')
+      .send({ username: 'alice', password: 'secret' });
+
+    assert.strictEqual(res.status, 200);
+    const user = await getRepository(User).findOneOrFail({
+      where: { jellyfinUserId: 'jf-living-room-alice' },
+    });
+    assert.strictEqual(user.mediaServerId, 'living-room');
+    assert.strictEqual(user.userType, UserType.EMBY);
+    // The avatar comes from the server the user signed in with
+    assert.match(
+      String(axiosHeadMock.mock.calls[0].arguments[0]),
+      /^http:\/\/living-room\.local:8096\/Users\/jf-living-room-alice\//
+    );
+
+    const wrong = await request(app)
+      .post('/auth/jellyfin')
+      .send({ username: 'bob', password: 'secret' });
+    assert.strictEqual(wrong.status, 401);
+  });
+});
+
 describe('GET /auth/me', () => {
   it('returns 403 when not authenticated', async () => {
     const res = await request(app).get('/auth/me');

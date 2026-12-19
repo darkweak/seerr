@@ -17,7 +17,13 @@ import type {
   UserResultsResponse,
   UserWatchDataResponse,
 } from '@server/interfaces/api/userInterfaces';
+import {
+  createJellyfinClient,
+  getJellyfinServers,
+  getPlexUsersWithAccess,
+} from '@server/lib/mediaServers';
 import { Permission, hasPermission } from '@server/lib/permissions';
+import type { AdditionalMediaServer } from '@server/lib/settings';
 import { getSettings } from '@server/lib/settings';
 import logger from '@server/logger';
 import { isAuthenticated } from '@server/middleware/auth';
@@ -694,14 +700,10 @@ router.post(
         select: { id: true, plexToken: true },
         where: { id: 1 },
       });
-      const mainPlexTv = new PlexTvAPI(mainUser.plexToken ?? '');
-
-      const plexUsersResponse = await mainPlexTv.getUsers();
+      const plexUsers = await getPlexUsersWithAccess(mainUser.plexToken ?? '');
       const createdUsers: User[] = [];
       let refreshedUsers = 0;
-      for (const rawUser of plexUsersResponse.MediaContainer.User) {
-        const account = rawUser.$;
-
+      for (const account of plexUsers) {
         if (account.email) {
           const user = await userRepository
             .createQueryBuilder('user')
@@ -725,19 +727,17 @@ router.post(
             await userRepository.save(user);
             refreshedUsers += 1;
           } else if (!body || body.plexIds.includes(account.id)) {
-            if (await mainPlexTv.checkUserAccess(parseInt(account.id))) {
-              const newUser = new User({
-                plexUsername: account.username,
-                email: account.email,
-                permissions: settings.main.defaultPermissions,
-                plexId: parseInt(account.id),
-                plexToken: '',
-                avatar: account.thumb,
-                userType: UserType.PLEX,
-              });
-              await userRepository.save(newUser);
-              createdUsers.push(newUser);
-            }
+            const newUser = new User({
+              plexUsername: account.username,
+              email: account.email,
+              permissions: settings.main.defaultPermissions,
+              plexId: parseInt(account.id),
+              plexToken: '',
+              avatar: account.thumb,
+              userType: UserType.PLEX,
+            });
+            await userRepository.save(newUser);
+            createdUsers.push(newUser);
           }
         }
       }
@@ -776,18 +776,35 @@ router.post(
       );
       jellyfinClient.setUserId(admin.jellyfinUserId ?? '');
 
-      //const jellyfinUsersResponse = await jellyfinClient.getUsers();
       const createdUsers: User[] = [];
-
-      jellyfinClient.setUserId(admin.jellyfinUserId ?? '');
-      const jellyfinUsers = await jellyfinClient.getUsers();
-
       const jellyfinUsersById = new Map(
-        jellyfinUsers.users.map((user) => [
+        (await jellyfinClient.getUsers()).users.map((user) => [
           normalizeJellyfinGuid(user.Id),
-          user,
+          { user, server: undefined as AdditionalMediaServer | undefined },
         ])
       );
+
+      for (const server of getJellyfinServers()) {
+        try {
+          const client = createJellyfinClient(
+            server,
+            settings.network.apiRequestTimeout
+          );
+
+          for (const user of (await client.getUsers()).users) {
+            jellyfinUsersById.set(normalizeJellyfinGuid(user.Id), {
+              user,
+              server,
+            });
+          }
+        } catch (e) {
+          logger.error('Failed to list the users of a media server', {
+            label: 'API',
+            server: server.name,
+            errorMessage: e.message,
+          });
+        }
+      }
 
       for (const rawJellyfinUserId of body.jellyfinUserIds) {
         const jellyfinUserId = normalizeJellyfinGuid(rawJellyfinUserId);
@@ -795,7 +812,8 @@ router.post(
           continue;
         }
 
-        const jellyfinUser = jellyfinUsersById.get(jellyfinUserId);
+        const { user: jellyfinUser, server } =
+          jellyfinUsersById.get(jellyfinUserId) ?? {};
 
         const user = await userRepository.findOne({
           select: ['id', 'jellyfinUserId'],
@@ -813,9 +831,11 @@ router.post(
             permissions: settings.main.defaultPermissions,
             avatar: `/avatarproxy/${jellyfinUser?.Id}`,
             userType:
-              settings.main.mediaServerType === MediaServerType.JELLYFIN
+              (server?.type ?? settings.main.mediaServerType) ===
+              MediaServerType.JELLYFIN
                 ? UserType.JELLYFIN
                 : UserType.EMBY,
+            mediaServerId: server?.id ?? null,
           });
 
           await userRepository.save(newUser);

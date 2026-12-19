@@ -1,6 +1,5 @@
 import type { PlexDevice } from '@server/interfaces/api/plexInterfaces';
 import cacheManager from '@server/lib/cache';
-import { getSettings } from '@server/lib/settings';
 import logger from '@server/logger';
 import { randomUUID } from 'node:crypto';
 import xml2js from 'xml2js';
@@ -85,7 +84,7 @@ interface ServerResponse {
 
 interface UsersResponse {
   MediaContainer: {
-    User: {
+    User?: {
       $: {
         id: string;
         title: string;
@@ -277,35 +276,6 @@ class PlexTvAPI extends ExternalAPI {
         { label: 'Plex.tv API' }
       );
       throw new Error('Invalid auth token', { cause: e });
-    }
-  }
-
-  public async checkUserAccess(userId: number): Promise<boolean> {
-    const settings = getSettings();
-
-    try {
-      if (!settings.plex.machineId) {
-        throw new Error('Plex is not configured!');
-      }
-
-      const usersResponse = await this.getUsers();
-
-      const users = usersResponse.MediaContainer.User;
-
-      const user = users.find((u) => parseInt(u.$.id) === userId);
-
-      if (!user) {
-        throw new Error(
-          "This user does not exist on the main Plex account's shared list"
-        );
-      }
-
-      return !!user.Server?.find(
-        (server) => server.$.machineIdentifier === settings.plex.machineId
-      );
-    } catch (e) {
-      logger.error(`Error checking user access: ${e.message}`);
-      return false;
     }
   }
 

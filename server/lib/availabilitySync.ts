@@ -17,6 +17,10 @@ import Media from '@server/entity/Media';
 import MediaRequest from '@server/entity/MediaRequest';
 import type Season from '@server/entity/Season';
 import { User } from '@server/entity/User';
+import MediaServerAvailability, {
+  saveMediaKeepingItems,
+} from '@server/lib/mediaServerAvailability';
+import { getAdminPlexToken } from '@server/lib/mediaServers';
 import type { RadarrSettings, SonarrSettings } from '@server/lib/settings';
 import { getSettings } from '@server/lib/settings';
 import logger from '@server/logger';
@@ -39,6 +43,8 @@ class AvailabilitySync {
   private jellyfinClient: JellyfinAPI;
   private jellyfinSeasonsCache: Record<string, JellyfinLibraryItem[]>;
   private jellyfinEpisodeExistsCache: Record<string, boolean>;
+
+  private additionalServers: MediaServerAvailability;
 
   private sonarrSeasonsCache: Record<string, SonarrSeason[]>;
   private radarrServers: RadarrSettings[];
@@ -138,17 +144,26 @@ class AvailabilitySync {
           return;
       }
 
+      this.additionalServers = new MediaServerAvailability(
+        await getAdminPlexToken(),
+        this.enable4kMovie,
+        this.enable4kShow
+      );
+
       for await (const media of this.loadAvailableMediaPaginated(pageSize)) {
         if (!this.running) {
           throw new Error('Job aborted');
         }
 
+        const [additional, additional4k] =
+          await this.additionalServers.check(media);
+
         // Check plex, radarr, and sonarr for that specific media and
         // if unavailable, then we change the status accordingly.
         // If a non-4k or 4k version exists in at least one of the instances, we will only update that specific version
         if (media.mediaType === 'movie') {
-          let movieExists = false;
-          let movieExists4k = false;
+          let movieExists = additional.exists;
+          let movieExists4k = additional4k.exists;
 
           // if (mediaServerType === MediaServerType.PLEX) {
           //   await this.mediaExistsInPlex(media, false);
@@ -243,8 +258,8 @@ class AvailabilitySync {
         // If both versions still exist in plex, we still need
         // to check through sonarr to verify season availability
         if (media.mediaType === 'tv') {
-          let showExists = false;
-          let showExists4k = false;
+          let showExists = additional.exists;
+          let showExists4k = additional4k.exists;
 
           //plex
           let existsInPlex = false;
@@ -393,6 +408,12 @@ class AvailabilitySync {
             ]);
           }
 
+          finalSeasons = new Map([...finalSeasons, ...additional.seasons]);
+          finalSeasons4k = new Map([
+            ...finalSeasons4k,
+            ...additional4k.seasons,
+          ]);
+
           // We need to fetch from TMDB to get the episode count for each season
           let tvShow: TmdbTvScanDetails | TmdbTvDetails | undefined;
           try {
@@ -536,8 +557,6 @@ class AvailabilitySync {
     is4k: boolean,
     mediaServerType: MediaServerType
   ): Promise<void> {
-    const mediaRepository = getRepository(Media);
-
     try {
       // Check if an approved request for this version is still in flight
       // to see if we need to keep the external metadata
@@ -607,7 +626,11 @@ class AvailabilitySync {
         { label: 'AvailabilitySync' }
       );
 
-      await mediaRepository.save(media);
+      const missingItems = isMediaProcessing
+        ? []
+        : (media.mediaServerItems ?? []).filter((item) => item.is4k === is4k);
+
+      await saveMediaKeepingItems(media, missingItems);
     } catch (ex) {
       logger.debug(
         `Failure updating the ${is4k ? '4K' : 'non-4K'} ${
@@ -627,8 +650,6 @@ class AvailabilitySync {
     is4k: boolean,
     mediaServerType: MediaServerType
   ): Promise<void> {
-    const mediaRepository = getRepository(Media);
-
     // Filter out only the values that are false
     // (media that should be deleted)
     const seasonsPendingRemoval = new Map(
@@ -676,7 +697,7 @@ class AvailabilitySync {
       }
 
       media.lastSeasonChange = new Date();
-      await mediaRepository.save(media);
+      await saveMediaKeepingItems(media);
     } catch (ex) {
       logger.debug(
         `Failure updating the ${

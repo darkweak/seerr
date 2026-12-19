@@ -4,6 +4,7 @@ import Button from '@app/components/Common/Button';
 import LoadingSpinner from '@app/components/Common/LoadingSpinner';
 import PageTitle from '@app/components/Common/PageTitle';
 import SensitiveInput from '@app/components/Common/SensitiveInput';
+import AdditionalMediaServers from '@app/components/Settings/AdditionalMediaServers';
 import LibraryItem from '@app/components/Settings/LibraryItem';
 import SettingsBadge from '@app/components/Settings/SettingsBadge';
 import useToasts from '@app/hooks/useToasts';
@@ -16,9 +17,13 @@ import {
   MagnifyingGlassIcon,
   XMarkIcon,
 } from '@heroicons/react/24/solid';
-import { ServerType } from '@server/constants/server';
+import { MediaServerType, ServerType } from '@server/constants/server';
 import type { PlexDevice } from '@server/interfaces/api/plexInterfaces';
-import type { PlexSettings, TautulliSettings } from '@server/lib/settings';
+import type {
+  AdditionalMediaServer,
+  PlexSettings,
+  TautulliSettings,
+} from '@server/lib/settings';
 import axios from 'axios';
 import { Field, Formik } from 'formik';
 import { orderBy } from 'lodash';
@@ -133,6 +138,9 @@ const SettingsPlex = ({ isSetupSettings }: SettingsPlexProps) => {
   } = useSWR<TautulliSettings>(
     isSetupSettings ? null : '/api/v1/settings/tautulli'
   );
+  const { data: additionalServers } = useSWR<AdditionalMediaServer[]>(
+    isSetupSettings ? null : '/api/v1/settings/mediaservers'
+  );
   const { data: dataSync, mutate: revalidateSync } = useSWR<SyncStatus>(
     '/api/v1/settings/plex/sync',
     {
@@ -225,6 +233,14 @@ const SettingsPlex = ({ isSetupSettings }: SettingsPlexProps) => {
     data?.libraries
       .filter((library) => library.enabled)
       .map((library) => library.id) ?? [];
+
+  const hasLibraryToScan =
+    activeLibraries.length > 0 ||
+    !!additionalServers?.some(
+      (server) =>
+        server.type === MediaServerType.PLEX &&
+        server.libraries.some((library) => library.enabled)
+    );
 
   const availablePresets = useMemo(() => {
     const finalPresets: PresetServerDisplay[] = [];
@@ -729,7 +745,7 @@ const SettingsPlex = ({ isSetupSettings }: SettingsPlexProps) => {
                 <Button
                   buttonType="warning"
                   onClick={() => startScan()}
-                  disabled={isSyncing || !activeLibraries.length}
+                  disabled={isSyncing || !hasLibraryToScan}
                 >
                   <MagnifyingGlassIcon />
                   <span>{intl.formatMessage(messages.startscan)}</span>
@@ -746,6 +762,7 @@ const SettingsPlex = ({ isSetupSettings }: SettingsPlexProps) => {
       </div>
       {!isSetupSettings && (
         <>
+          <AdditionalMediaServers />
           <div className="mb-6 mt-10">
             <h3 className="heading">
               {intl.formatMessage(messages.tautulliSettings)}

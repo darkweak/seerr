@@ -2,9 +2,9 @@ import { MediaServerType } from '@server/constants/server';
 import { getRepository } from '@server/datasource';
 import { User } from '@server/entity/User';
 import ImageProxy from '@server/lib/imageproxy';
+import { getUserJellyfinServer } from '@server/lib/mediaServers';
 import { getSettings } from '@server/lib/settings';
 import logger from '@server/logger';
-import { getHostname } from '@server/utils/getHostname';
 import axios from 'axios';
 import { Router } from 'express';
 import gravatarUrl from 'gravatar-url';
@@ -21,11 +21,18 @@ function initAvatarImageProxy() {
   return _avatarImageProxy;
 }
 
-function getJellyfinAvatarUrl(userId: string) {
-  const settings = getSettings();
-  return settings.main.mediaServerType === MediaServerType.JELLYFIN
-    ? `${getHostname()}/UserImage?UserId=${userId}`
-    : `${getHostname()}/Users/${userId}/Images/Primary?quality=90`;
+function getJellyfinAvatarUrl(
+  user: Pick<User, 'jellyfinUserId' | 'mediaServerId'>
+) {
+  const server = getUserJellyfinServer(user.mediaServerId);
+
+  if (!server) {
+    return undefined;
+  }
+
+  return server.type === MediaServerType.JELLYFIN
+    ? `${server.hostname}/UserImage?UserId=${user.jellyfinUserId}`
+    : `${server.hostname}/Users/${user.jellyfinUserId}/Images/Primary?quality=90`;
 }
 
 function computeImageHash(buffer: Buffer): string {
@@ -40,7 +47,11 @@ export async function checkAvatarChanged(
       return { changed: false };
     }
 
-    const jellyfinAvatarUrl = getJellyfinAvatarUrl(user.jellyfinUserId);
+    const jellyfinAvatarUrl = getJellyfinAvatarUrl(user);
+
+    if (!jellyfinAvatarUrl) {
+      return { changed: false };
+    }
 
     let headResponse;
     try {
@@ -52,14 +63,14 @@ export async function checkAvatarChanged(
       return { changed: false };
     }
 
-    const settings = getSettings();
+    const serverType = getUserJellyfinServer(user.mediaServerId)?.type;
     let remoteVersion: string;
-    if (settings.main.mediaServerType === MediaServerType.JELLYFIN) {
+    if (serverType === MediaServerType.JELLYFIN) {
       const remoteLastModifiedStr = headResponse.headers['last-modified'] || '';
       remoteVersion = (
         Date.parse(remoteLastModifiedStr) || Date.now()
       ).toString();
-    } else if (settings.main.mediaServerType === MediaServerType.EMBY) {
+    } else if (serverType === MediaServerType.EMBY) {
       remoteVersion =
         headResponse.headers['etag']?.replace(/"/g, '') ||
         Date.now().toString();
@@ -124,10 +135,10 @@ router.get('/:jellyfinUserId', async (req, res, next) => {
       size: 200,
     });
 
-    const jellyfinAvatarUrl = getJellyfinAvatarUrl(req.params.jellyfinUserId);
+    const jellyfinAvatarUrl = user && getJellyfinAvatarUrl(user);
 
     let imageData;
-    if (user?.avatarVersion) {
+    if (user?.avatarVersion && jellyfinAvatarUrl) {
       imageData = await avatarImageCache.getImage(
         jellyfinAvatarUrl,
         fallbackUrl

@@ -1,3 +1,4 @@
+import type { JellyfinLoginResponse } from '@server/api/jellyfin';
 import JellyfinAPI from '@server/api/jellyfin';
 import PlexTvAPI from '@server/api/plextv';
 import { ApiErrorCode } from '@server/constants/error';
@@ -6,7 +7,13 @@ import { UserType } from '@server/constants/user';
 import { getRepository } from '@server/datasource';
 import { User } from '@server/entity/User';
 import { startJobs } from '@server/job/schedule';
+import {
+  getJellyfinServers,
+  getPlexUsersWithAccess,
+  getUserJellyfinServer,
+} from '@server/lib/mediaServers';
 import { Permission } from '@server/lib/permissions';
+import type { AdditionalMediaServer } from '@server/lib/settings';
 import { getSettings } from '@server/lib/settings';
 import logger from '@server/logger';
 import { isAuthenticated } from '@server/middleware/auth';
@@ -130,8 +137,6 @@ authRoutes.post('/plex', async (req, res, next) => {
         select: { id: true, plexToken: true, plexId: true, email: true },
         where: { id: 1 },
       });
-      const mainPlexTv = new PlexTvAPI(mainUser.plexToken ?? '');
-
       if (!account.id) {
         logger.error('Plex ID was missing from Plex.tv response', {
           label: 'API',
@@ -149,7 +154,9 @@ authRoutes.post('/plex', async (req, res, next) => {
       if (
         account.id === mainUser.plexId ||
         (account.email === mainUser.email && !mainUser.plexId) ||
-        (await mainPlexTv.checkUserAccess(account.id))
+        (await getPlexUsersWithAccess(mainUser.plexToken ?? '')).some(
+          ({ id }) => Number(id) === account.id
+        )
       ) {
         if (user) {
           if (!user.plexId) {
@@ -336,11 +343,41 @@ authRoutes.post('/jellyfin', async (req, res, next) => {
       }
     }
 
-    const account = await jellyfinserver.login(
-      body.username,
-      body.password,
-      clientIp
-    );
+    // Users of the additional servers can sign in once Seerr is set up
+    const loginServers =
+      settings.main.mediaServerType !== MediaServerType.NOT_CONFIGURED &&
+      (await userRepository.count())
+        ? getJellyfinServers()
+        : [];
+    let account: JellyfinLoginResponse | undefined;
+    let loginServer: AdditionalMediaServer | undefined;
+
+    try {
+      account = await jellyfinserver.login(
+        body.username,
+        body.password,
+        clientIp
+      );
+    } catch (e) {
+      for (const server of loginServers) {
+        try {
+          account = await new JellyfinAPI(
+            getHostname(server),
+            undefined,
+            deviceId,
+            server.type
+          ).login(body.username, body.password, clientIp);
+          loginServer = server;
+          break;
+        } catch {
+          // The user may be on the next server
+        }
+      }
+
+      if (!account) {
+        throw e;
+      }
+    }
 
     // Next let's see if the user already exists
     user = await userRepository.findOne({
@@ -467,6 +504,7 @@ authRoutes.post('/jellyfin', async (req, res, next) => {
       );
       user.avatar = getUserAvatarUrl(user);
       user.jellyfinUsername = account.User.Name;
+      user.mediaServerId = loginServer?.id ?? null;
 
       if (user.username === account.User.Name) {
         user.username = '';
@@ -504,9 +542,11 @@ authRoutes.post('/jellyfin', async (req, res, next) => {
         jellyfinDeviceId: deviceId,
         permissions: settings.main.defaultPermissions,
         userType:
-          settings.main.mediaServerType === MediaServerType.JELLYFIN
+          (loginServer?.type ?? settings.main.mediaServerType) ===
+          MediaServerType.JELLYFIN
             ? UserType.JELLYFIN
             : UserType.EMBY,
+        mediaServerId: loginServer?.id ?? null,
       });
       user.avatar = getUserAvatarUrl(user);
 
@@ -921,18 +961,19 @@ authRoutes.post('/logout', async (req, res, next) => {
         .where('user.id = :id', { id: userId })
         .getOne();
 
-      if (user?.jellyfinUserId && user.jellyfinDeviceId) {
+      const server = getUserJellyfinServer(user?.mediaServerId);
+
+      if (user?.jellyfinUserId && user.jellyfinDeviceId && server) {
         try {
-          const baseUrl = getHostname();
           try {
-            await axios.delete(`${baseUrl}/Devices`, {
+            await axios.delete(`${server.hostname}/Devices`, {
               params: { Id: user.jellyfinDeviceId },
               headers: {
                 Authorization: `MediaBrowser Client="Seerr", Device="Seerr", DeviceId="seerr", Version="${
-                  settings.main.mediaServerType === MediaServerType.EMBY
+                  server.type === MediaServerType.EMBY
                     ? '1.0.0'
                     : getAppVersion()
-                }", Token="${settings.jellyfin.apiKey}"`,
+                }", Token="${server.apiKey}"`,
               },
             });
           } catch (error) {

@@ -17,6 +17,7 @@ import { getSettings } from '@server/lib/settings';
 import logger from '@server/logger';
 import { DbAwareColumn, resolveDbType } from '@server/utils/DbColumnHelper';
 import { getHostname } from '@server/utils/getHostname';
+import { isEqual } from 'lodash';
 import {
   AfterLoad,
   Column,
@@ -30,6 +31,57 @@ import {
 import Issue from './Issue';
 import { MediaRequest } from './MediaRequest';
 import Season from './Season';
+
+const jsonArrayTransformer = {
+  from: <T>(value: string | null): T[] | null => {
+    if (value == null) {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(value);
+      return Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  },
+  to: <T>(value: T[] | null): string | null =>
+    value == null ? null : JSON.stringify(value),
+};
+
+export interface MediaServerItem {
+  serverId: string;
+  itemId: string;
+  is4k: boolean;
+}
+
+export interface MediaServerLink {
+  serverName: string;
+  url: string;
+  iOSUrl?: string;
+  is4k: boolean;
+}
+
+const plexWebUrl = (
+  webAppUrl: string | undefined,
+  machineId: string | undefined,
+  ratingKey: string
+): string =>
+  `${
+    webAppUrl ? webAppUrl : 'https://app.plex.tv/desktop'
+  }#!/server/${machineId}/details?key=%2Flibrary%2Fmetadata%2F${ratingKey}`;
+
+const plexAppUrl = (machineId: string | undefined, ratingKey: string): string =>
+  `plex://preplay/?metadataKey=%2Flibrary%2Fmetadata%2F${ratingKey}&server=${machineId}`;
+
+const jellyfinWebUrl = (
+  type: MediaServerType,
+  host: string,
+  serverId: string,
+  itemId: string
+): string =>
+  `${host}/web/index.html#!/${
+    type === MediaServerType.EMBY ? 'item' : 'details'
+  }?id=${itemId}&context=home&serverId=${serverId}`;
 
 @Entity()
 @Index(['tmdbId', 'mediaType'])
@@ -215,23 +267,16 @@ class Media {
   @Column({
     type: 'text',
     nullable: true,
-    transformer: {
-      from: (value: string | null): string[] | null => {
-        if (value == null) {
-          return null;
-        }
-        try {
-          const parsed = JSON.parse(value);
-          return Array.isArray(parsed) ? parsed : null;
-        } catch {
-          return null;
-        }
-      },
-      to: (value: string[] | null): string | null =>
-        value == null ? null : JSON.stringify(value),
-    },
+    transformer: jsonArrayTransformer,
   })
   public plexRatingKeys?: string[] | null;
+
+  @Column({
+    type: 'text',
+    nullable: true,
+    transformer: jsonArrayTransformer,
+  })
+  public mediaServerItems?: MediaServerItem[] | null;
 
   @Column({ nullable: true, type: 'varchar' })
   public jellyfinMediaId?: string | null;
@@ -247,6 +292,8 @@ class Media {
 
   public mediaUrl?: string;
   public mediaUrl4k?: string;
+
+  public mediaServerLinks?: MediaServerLink[];
 
   public iOSPlexUrl?: string;
   public iOSPlexUrl4k?: string;
@@ -288,6 +335,17 @@ class Media {
     ];
   }
 
+  public addMediaServerItem(item: MediaServerItem): boolean {
+    const items = this.mediaServerItems ?? [];
+
+    if (items.some((existing) => isEqual(existing, item))) {
+      return false;
+    }
+
+    this.mediaServerItems = [...items, item];
+    return true;
+  }
+
   public resetServiceData(is4k?: boolean): void {
     if (is4k === undefined || !is4k) {
       this.serviceId = null;
@@ -306,6 +364,10 @@ class Media {
     if (is4k === undefined) {
       this.plexRatingKeys = null;
     }
+    const otherItems = this.mediaServerItems?.filter(
+      (item) => is4k !== undefined && item.is4k !== is4k
+    );
+    this.mediaServerItems = otherItems?.length ? otherItems : null;
   }
 
   @AfterLoad()
@@ -315,13 +377,8 @@ class Media {
 
     if (getSettings().main.mediaServerType == MediaServerType.PLEX) {
       if (this.ratingKey) {
-        this.mediaUrl = `${
-          webAppUrl ? webAppUrl : 'https://app.plex.tv/desktop'
-        }#!/server/${machineId}/details?key=%2Flibrary%2Fmetadata%2F${
-          this.ratingKey
-        }`;
-
-        this.iOSPlexUrl = `plex://preplay/?metadataKey=%2Flibrary%2Fmetadata%2F${this.ratingKey}&server=${machineId}`;
+        this.mediaUrl = plexWebUrl(webAppUrl, machineId, this.ratingKey);
+        this.iOSPlexUrl = plexAppUrl(machineId, this.ratingKey);
 
         if (tautulliUrl) {
           this.tautulliUrl = `${tautulliUrl}/info?rating_key=${this.ratingKey}`;
@@ -329,23 +386,15 @@ class Media {
       }
 
       if (this.ratingKey4k) {
-        this.mediaUrl4k = `${
-          webAppUrl ? webAppUrl : 'https://app.plex.tv/desktop'
-        }#!/server/${machineId}/details?key=%2Flibrary%2Fmetadata%2F${
-          this.ratingKey4k
-        }`;
-
-        this.iOSPlexUrl4k = `plex://preplay/?metadataKey=%2Flibrary%2Fmetadata%2F${this.ratingKey4k}&server=${machineId}`;
+        this.mediaUrl4k = plexWebUrl(webAppUrl, machineId, this.ratingKey4k);
+        this.iOSPlexUrl4k = plexAppUrl(machineId, this.ratingKey4k);
 
         if (tautulliUrl) {
           this.tautulliUrl4k = `${tautulliUrl}/info?rating_key=${this.ratingKey4k}`;
         }
       }
     } else {
-      const pageName =
-        getSettings().main.mediaServerType == MediaServerType.EMBY
-          ? 'item'
-          : 'details';
+      const { mediaServerType } = getSettings().main;
       const { serverId, externalHostname } = getSettings().jellyfin;
       const jellyfinHost =
         externalHostname && externalHostname.length > 0
@@ -353,12 +402,60 @@ class Media {
           : getHostname();
 
       if (this.jellyfinMediaId) {
-        this.mediaUrl = `${jellyfinHost}/web/index.html#!/${pageName}?id=${this.jellyfinMediaId}&context=home&serverId=${serverId}`;
+        this.mediaUrl = jellyfinWebUrl(
+          mediaServerType,
+          jellyfinHost,
+          serverId,
+          this.jellyfinMediaId
+        );
       }
       if (this.jellyfinMediaId4k) {
-        this.mediaUrl4k = `${jellyfinHost}/web/index.html#!/${pageName}?id=${this.jellyfinMediaId4k}&context=home&serverId=${serverId}`;
+        this.mediaUrl4k = jellyfinWebUrl(
+          mediaServerType,
+          jellyfinHost,
+          serverId,
+          this.jellyfinMediaId4k
+        );
       }
     }
+  }
+
+  @AfterLoad()
+  public setMediaServerLinks(): void {
+    if (!this.mediaServerItems?.length) {
+      return;
+    }
+
+    this.mediaServerLinks = getSettings().mediaServers.flatMap((server) =>
+      [false, true].flatMap((is4k) => {
+        const item = this.mediaServerItems?.findLast(
+          ({ serverId, is4k: itemIs4k }) =>
+            serverId === server.id && itemIs4k === is4k
+        );
+
+        if (!item) {
+          return [];
+        }
+
+        return server.type === MediaServerType.PLEX
+          ? {
+              serverName: server.name,
+              url: plexWebUrl(server.externalUrl, server.serverId, item.itemId),
+              iOSUrl: plexAppUrl(server.serverId, item.itemId),
+              is4k,
+            }
+          : {
+              serverName: server.name,
+              url: jellyfinWebUrl(
+                server.type,
+                server.externalUrl || getHostname(server),
+                server.serverId,
+                item.itemId
+              ),
+              is4k,
+            };
+      })
+    );
   }
 
   @AfterLoad()
