@@ -1,0 +1,79 @@
+---
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+name: Release to GHCR
+
+on:
+  push:
+    tags:
+      - 'multi-server-v*'
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Checkout
+        run: git clone --depth 1 --branch "$GITHUB_REF_NAME" "https://github.com/$GITHUB_REPOSITORY" .
+
+      # Docker Hardened Images need credentials, so use the public Node image
+      - name: Build
+        run: |
+          sed -i -E \
+            -e 's|^FROM dhi\.io/node:22-alpine3\.24-dev@sha256:[0-9a-f]+|FROM node:22-alpine3.24|' \
+            -e 's|chown node:node /app|mkdir -p /app \&\& chown node:node /app|' \
+            Dockerfile
+          if grep -q 'dhi\.io' Dockerfile; then exit 1; fi
+
+          # The runner's built-in builder fails on dangling links in node_modules
+          docker buildx create --use
+          docker buildx build --load \
+            --build-arg COMMIT_TAG="$GITHUB_SHA" \
+            --build-arg SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)" \
+            --label org.opencontainers.image.source="https://github.com/$GITHUB_REPOSITORY" \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --label org.opencontainers.image.version="${GITHUB_REF_NAME#multi-server-}" \
+            --tag "$IMAGE:${GITHUB_REF_NAME#multi-server-}-$ARCH" .
+
+      - name: Check that it starts
+        run: |
+          docker run -d --name seerr -p 5055:5055 "$IMAGE:${GITHUB_REF_NAME#multi-server-}-$ARCH"
+          curl --fail --silent --show-error --retry 60 --retry-delay 1 --retry-all-errors \
+            http://localhost:5055/api/v1/status || { docker logs seerr; exit 1; }
+
+      - name: Push
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:${GITHUB_REF_NAME#multi-server-}-$ARCH"
+
+  publish:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Publish multi-arch image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#multi-server-}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create \
+            --tag "$IMAGE:$VERSION" --tag "$IMAGE:latest" \
+            "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
